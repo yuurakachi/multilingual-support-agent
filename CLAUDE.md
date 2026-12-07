@@ -46,7 +46,17 @@ Also:
 
 ## Phases
 
-Phases 0-5 (text agent), phases 6-11 (voice channel) and the ElevenLabs option are complete. **Nothing is in progress.** Wait for the owner to say what is next. The eval system built on the conversation logs is still planned for after the voice channel.
+Phases 0-5 (text agent), phases 6-11 (voice channel) and the ElevenLabs option are complete. **In progress: RAG on branch `rag`** (see below); phase RAG-1 is done, RAG-2 is next and waits for the owner's approval. The eval system built on the conversation logs is still planned for after that.
+
+### RAG and Cloud Run (branch `rag`, started 2026-12-06)
+
+Goal: a `search_help_center` tool backed by embeddings and a local vector index, measured with retrieval evals, then a Cloud Run deploy.
+
+- RAG-0 (done): plan. RAG-1 (done): research. RAG-2: local pipeline. RAG-3: evals (hit@k, MRR). RAG-4: Cloud Run deploy. RAG-5: README and Pull Request. Stop for approval after each.
+- Owner's decisions: target $0 on Google Cloud (a billing account is allowed; set a budget alert before the first deploy; Cloud Run with min-instances=0; no hourly-billed services such as Vertex Vector Search, Cloud SQL or AlloyDB; ask before anything that may cost money). Help-center corpus in Spanish, Japanese and English, plus an English-only index to compare cross-lingual retrieval with the same eval questions. The text and voice system prompts may change (when to search, how to cite); show the exact diff before committing, since `system_prompt_sha256` will change.
+- Assumed in the plan: the Cloud Run endpoint stays private (IAM); citations are shown in the text chat but not read aloud; retrieval details go in the existing `tool_calls[].result` (new fields only).
+- **Chosen in RAG-1:** `gemini-embedding-001` through the Gemini API (free tier to start; $0.15 per million input tokens when paid; 3072 dimensions by default, reducible with `output_dimensionality`; `task_type` `RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY`) and `sqlite-vec` (SQLite extension, one file, no server). Local `multilingual-e5-small` (118M parameters) as a comparison and free fallback. Ruled out: `gemini-embedding-2` (no `task_type`), Vertex `text-multilingual-embedding-002` (no free tier), ChromaDB / FAISS / LanceDB (more dependencies, no gain for a corpus this small).
+- Not verified yet on official pages: the Gemini API free-tier limits for embeddings and the Cloud Run free quotas for the chosen region. Check them before quoting any number. Cloud Run disks are not persistent, so the index must ship inside the image.
 
 ### Text agent
 
