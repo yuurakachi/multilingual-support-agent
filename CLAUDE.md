@@ -46,7 +46,7 @@ Also:
 
 ## Phases
 
-Phases 0-5 (text agent), phases 6-11 (voice channel) and the ElevenLabs option are complete. **In progress: RAG on branch `rag`** (see below); phase RAG-1 is done, RAG-2 is next and waits for the owner's approval. The eval system built on the conversation logs is still planned for after that.
+Phases 0-5 (text agent), phases 6-11 (voice channel) and the ElevenLabs option are complete. **In progress: RAG on branch `rag`** (see below); phases RAG-1 and RAG-2 are done, RAG-3 (evals) is next and waits for the owner's approval. The eval system built on the conversation logs is still planned for after that.
 
 ### RAG and Cloud Run (branch `rag`, started 2026-12-06)
 
@@ -57,6 +57,9 @@ Goal: a `search_help_center` tool backed by embeddings and a local vector index,
 - Assumed in the plan: the Cloud Run endpoint stays private (IAM); citations are shown in the text chat but not read aloud; retrieval details go in the existing `tool_calls[].result` (new fields only).
 - **Chosen in RAG-1:** `gemini-embedding-001` through the Gemini API (free tier to start; $0.15 per million input tokens when paid; 3072 dimensions by default, reducible with `output_dimensionality`; `task_type` `RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY`) and `sqlite-vec` (SQLite extension, one file, no server). Local `multilingual-e5-small` (118M parameters) as a comparison and free fallback. Ruled out: `gemini-embedding-2` (no `task_type`), Vertex `text-multilingual-embedding-002` (no free tier), ChromaDB / FAISS / LanceDB (more dependencies, no gain for a corpus this small).
 - Not verified yet on official pages: the Gemini API free-tier limits for embeddings and the Cloud Run free quotas for the chosen region. Check them before quoting any number. Cloud Run disks are not persistent, so the index must ship inside the image.
+- **RAG-2 (done, 2026-12-06):** 8 articles x 3 languages in `help_center/`, 69 sections indexed with 768-dimension vectors (cosine distance). `search_help_center(query)` returns the top 3 sections with a score; it is sent to the model only when `data/help_center.db` exists, so the scenario runners (which build `SupportAgent` without a help center) behave as before. The Gemini key should come from a project without billing, so the free tier applies; the deploy of RAG-4 should use a separate project. The prompt change (new "Help center" section; text cites "Source: <title>", voice does not) was approved by the owner and committed.
+  - Live check: Spanish and Japanese chats searched, answered from the right article, cited it, said "I don't have that information" for an uncovered question (gift cards), and did not search for an order question (asked for the email first).
+  - Findings for RAG-3: with all three languages in one index, the top 3 is often the same section in three languages, wasting two of the three slots (consider filtering by language or keeping one result per article). An uncovered question scored about 0.6 against about 0.7 for covered ones: too close for a fixed score threshold, so the model decides relevance for now. The local `multilingual-e5-small` comparison was moved to RAG-3 (it brings PyTorch, several hundred MB).
 
 ### Text agent
 
@@ -115,6 +118,7 @@ python -m support_agent        # interactive chat against the live API (--reset-
 npx -y @elevenlabs/cli@latest onboard init   # only to get an ElevenLabs key into .env
 python -m support_agent --voice   # push-to-talk voice chat: hold SPACE to talk, N new conversation, Q or Esc to leave. Needs a microphone, GROQ_API_KEY and STT_MODEL in .env
 python -m support_agent.run_scenarios   # ten scripted conversations against the live API (costs ~$0.12 per full run)
+python -m support_agent.build_index   # embed help_center/ into data/help_center.db (needs GEMINI_API_KEY and EMBEDDING_MODEL; rerun after editing an article)
 python -m support_agent.latency_report  # average and worst-case latency per voice stage, from logs/ (or pass log files / folders)
 python -m support_agent.run_voice_scenarios   # the ten scenarios as speech, no microphone, live APIs (roughly $0.10-0.15 of Claude per full run; exits 1 because two scenarios are known to fail; --play to listen, --list, --make-audio to regenerate scenarios/audio/)
 ```
@@ -124,7 +128,10 @@ python -m support_agent.run_voice_scenarios   # the ten scenarios as speech, no 
 - `support_agent/db.py` — SQLite connection and schema
 - `support_agent/seed.py` — deterministic simulated data; ORD-1001..ORD-1008 are hand-picked anchor orders with a known state
 - `support_agent/tools.py` — the five support tools
-- `support_agent/tool_registry.py` — JSON Schema tool definitions sent to the model, and `execute_tool` dispatcher
+- `support_agent/tool_registry.py` — JSON Schema tool definitions sent to the model (`TOOL_DEFINITIONS` plus `HELP_CENTER_TOOL`), and `execute_tool` dispatcher
+- `support_agent/help_center.py` — RAG: `load_chunks` (one chunk per `## ` section), `GeminiEmbedder` (one `batchEmbedContents` POST with `httpx2`), `build_index` (sqlite-vec `vec0` table plus `index_info` with the model), `HelpCenter.search`, `open_help_center` (None when there is no index)
+- `support_agent/build_index.py` — CLI that builds `data/help_center.db`
+- `help_center/<es|ja|en>/<article>.md` — the help-center articles; the same file names in every language
 - `support_agent/prompts.py` — `build_system_prompt(setting, identifiers, style)`: the store policies shared by every channel plus the three parts a channel supplies (store name: Kumo Market). `SYSTEM_PROMPT` is the text chat's prompt, `VOICE_SYSTEM_PROMPT` the voice call's
 - `support_agent/channels.py` — `Channel` (name, system prompt, fallback message, optional per-language fallbacks), `TEXT_CHANNEL` and `VOICE_CHANNEL`
 - `support_agent/config.py` — `Settings` from env (`ANTHROPIC_MODEL`, optional `ANTHROPIC_EFFORT`, `AGENT_MAX_ITERATIONS`) and `VoiceSettings` (`GROQ_API_KEY`, `STT_MODEL`, optional `TTS_VOICE_ES/JA/EN`)
@@ -154,7 +161,8 @@ python -m support_agent.run_voice_scenarios   # the ten scenarios as speech, no 
 
 ## Conventions
 
-- Tools take the SQLite connection as first argument and return a dict: `{"ok": True, ...}` or `{"ok": False, "error_code", "message"}`. Error codes are stable identifiers the evals will rely on; do not rename them casually.
+- Tools take the SQLite connection as first argument and return a dict: `{"ok": True, ...}` or `{"ok": False, "error_code", "message"}`. Error codes are stable identifiers the evals will rely on; do not rename them casually. The exception is `search_help_center`, which takes the `HelpCenter` instead (`execute_tool(..., help_center)`); its errors are `invalid_input` and `search_unavailable`, and its result has `query`, `embedding_model` and `results` (`article`, `language`, `title`, `section`, `text`, `score`).
+- Help-center articles are the source of truth for general store questions, so they must agree with the policies in `prompts.py` (for example, no refund arrival times). A query must be embedded with the same model as the index: `HelpCenter` refuses an index built with another `EMBEDDING_MODEL`.
 - Date-dependent tools accept a keyword-only `now` so tests never depend on the real clock. The agent's tool calls never pass `now`, so a test that seeds the store with a fixed `today` and lets the agent call a date-dependent tool must also freeze `support_agent.tools._utc_now` with `monkeypatch` (as `test_each_scenario_starts_from_a_fresh_store` does). Otherwise the test breaks weeks later, when the real date leaves the refund window.
 - Tool unit tests use the small hand-written store in `tests/conftest.py`, not the seed data.
 - Tests never call the real API: they script a `FakeClient` (`tests/fakes.py`). For a live check without typing, pipe lines into the chat: `printf '%s\n' "message" "/exit" | python -m support_agent`.
