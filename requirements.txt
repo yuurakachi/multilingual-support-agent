@@ -1,6 +1,7 @@
 anthropic>=0.40
 python-dotenv>=1.0
 pytest>=8.0
+sqlite-vec>=0.1.9   # vector search inside SQLite, for the help-center index
 
 # Voice channel (python -m support_agent --voice). All free, no paid service.
 numpy>=2.0          # audio samples

@@ -150,6 +150,28 @@ class VoiceSettings:
         )
 
 
+@dataclass(frozen=True)
+class HelpCenterSettings:
+    """What help-center search needs: a Gemini API key and the embedding model."""
+
+    gemini_api_key: str
+    # Like the Claude model, the embedding model is named only in .env.
+    embedding_model: str
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] = os.environ) -> HelpCenterSettings:
+        gemini_api_key = env.get("GEMINI_API_KEY", "").strip()
+        if not gemini_api_key:
+            raise ConfigError(
+                "GEMINI_API_KEY is not set. Create a free key at https://aistudio.google.com "
+                "and add it to .env."
+            )
+        return cls(
+            gemini_api_key=gemini_api_key,
+            embedding_model=_required_if(env, "EMBEDDING_MODEL", True),
+        )
+
+
 def _choice(env: Mapping[str, str], name: str, allowed: tuple[str, ...]) -> str:
     """An optional setting that must be one of `allowed`; the first one is the default."""
     value = env.get(name, "").strip().lower() or allowed[0]
@@ -174,3 +196,8 @@ def load_settings() -> Settings:
 def load_voice_settings() -> VoiceSettings:
     load_dotenv(PROJECT_ROOT / ".env")
     return VoiceSettings.from_env()
+
+
+def load_help_center_settings() -> HelpCenterSettings:
+    load_dotenv(PROJECT_ROOT / ".env")
+    return HelpCenterSettings.from_env()
