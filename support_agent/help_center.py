@@ -231,6 +231,10 @@ class HelpCenter:
     def search(self, query: str) -> list[dict]:
         """The sections closest in meaning to `query`, best first. Raises EmbeddingError."""
         [vector] = self.embedder.embed([query], "RETRIEVAL_QUERY")
+        return self.search_vector(vector)
+
+    def search_vector(self, vector: list[float]) -> list[dict]:
+        """Like search, for a question that is already embedded (the evals embed in batches)."""
         rows = self.conn.execute(
             """
             SELECT chunks.article, chunks.language, chunks.title, chunks.section,
