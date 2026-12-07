@@ -18,10 +18,14 @@ import re
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
 
+from support_agent.help_center import EmbeddingError
+
 CURRENCY = "USD"
 MAX_ADDRESS_LENGTH = 300
 REFUND_WINDOW_DAYS = 30
 MAX_TEXT_LENGTH = 2000
+
+MAX_QUERY_LENGTH = 500
 
 _EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
@@ -311,4 +315,32 @@ def escalate_to_human(
         "ok": True,
         "escalation_id": _public_id("ESC", cursor.lastrowid),
         "status": "queued",
+    }
+
+
+def search_help_center(help_center, query: str) -> dict:
+    """Search the help-center articles. Takes a HelpCenter instead of the store connection."""
+    if not _is_text(query):
+        return _error("invalid_input", "A search query is required.")
+    if len(query.strip()) > MAX_QUERY_LENGTH:
+        return _error(
+            "invalid_input", f"The query is too long (maximum {MAX_QUERY_LENGTH} characters)."
+        )
+    if help_center is None:
+        return _error("search_unavailable", "The help center cannot be searched right now.")
+
+    try:
+        results = help_center.search(query.strip())
+    except EmbeddingError as error:
+        # Only the reason category: the raw message may name the account or quota.
+        return _error(
+            "search_unavailable",
+            "The help center cannot be searched right now.",
+            detail=type(error).__name__,
+        )
+    return {
+        "ok": True,
+        "query": query.strip(),
+        "embedding_model": help_center.embedder.model,
+        "results": results,
     }

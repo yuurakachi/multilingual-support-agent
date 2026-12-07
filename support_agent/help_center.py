@@ -24,7 +24,7 @@ from typing import Callable, Protocol
 import httpx2
 import sqlite_vec
 
-from support_agent.config import PROJECT_ROOT
+from support_agent.config import PROJECT_ROOT, load_help_center_settings
 
 ARTICLES_DIR = PROJECT_ROOT / "help_center"
 INDEX_PATH = PROJECT_ROOT / "data" / "help_center.db"
@@ -265,3 +265,16 @@ def _index_info(conn: sqlite3.Connection) -> dict[str, str]:
         raise HelpCenterError(
             "The help-center index is empty. Build it with python -m support_agent.build_index."
         ) from None
+
+
+def open_help_center(path: Path = INDEX_PATH) -> HelpCenter | None:
+    """The live help center, or None when no index has been built.
+
+    Raises ConfigError when the index exists but GEMINI_API_KEY or
+    EMBEDDING_MODEL is missing, and HelpCenterError when it does not match.
+    """
+    if not Path(path).exists():
+        return None
+    settings = load_help_center_settings()
+    embedder = GeminiEmbedder(settings.gemini_api_key, settings.embedding_model)
+    return HelpCenter(connect_index(path), embedder)

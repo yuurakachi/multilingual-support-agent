@@ -3,8 +3,11 @@ import zlib
 
 import httpx2
 import pytest
+from fakes import FakeClient, response, text, tool_use
 
-from support_agent.config import ConfigError, HelpCenterSettings
+from support_agent.agent import SupportAgent
+from support_agent.config import ConfigError, HelpCenterSettings, Settings
+from support_agent.tool_registry import HELP_CENTER_TOOL, TOOL_DEFINITIONS, execute_tool
 from support_agent.help_center import (
     ARTICLES_DIR,
     BATCH_SIZE,
@@ -16,8 +19,11 @@ from support_agent.help_center import (
     build_index,
     connect_index,
     load_chunks,
+    open_help_center,
     parse_article,
 )
+
+SETTINGS = Settings(model="test-model", max_iterations=4)
 
 
 class WordEmbedder:
@@ -214,3 +220,70 @@ def test_help_center_settings_from_env():
 def test_help_center_settings_require_key_and_model(env, missing):
     with pytest.raises(ConfigError, match=missing):
         HelpCenterSettings.from_env(env)
+
+
+# --- The tool, the registry and the agent ---
+
+
+def test_search_tool_returns_results_with_the_model_name(index):
+    result = execute_tool(None, "search_help_center", {"query": " accept paypal "}, HelpCenter(index, WordEmbedder()))
+
+    assert result["ok"] is True
+    assert result["query"] == "accept paypal"
+    assert result["embedding_model"] == "fake-embedding"
+    assert result["results"][0]["article"] == "payment"
+
+
+@pytest.mark.parametrize("query", ["", "   ", "x" * 501])
+def test_search_tool_rejects_empty_or_huge_queries(index, query):
+    result = execute_tool(None, "search_help_center", {"query": query}, HelpCenter(index, WordEmbedder()))
+    assert result["error_code"] == "invalid_input"
+
+
+def test_search_tool_without_help_center_is_unavailable():
+    result = execute_tool(None, "search_help_center", {"query": "hello"})
+    assert result["error_code"] == "search_unavailable"
+
+
+def test_search_tool_reports_embedding_failure_without_raising(index):
+    class BrokenEmbedder(WordEmbedder):
+        def embed(self, texts, task_type):
+            raise EmbeddingError("quota exceeded for project 123")
+
+    result = execute_tool(None, "search_help_center", {"query": "hello"}, HelpCenter(index, BrokenEmbedder()))
+
+    assert result["error_code"] == "search_unavailable"
+    assert "123" not in json.dumps(result)
+
+
+def test_search_tool_rejects_extra_arguments(index):
+    result = execute_tool(None, "search_help_center", {"query": "a", "k": 9}, HelpCenter(index, WordEmbedder()))
+    assert result["error_code"] == "invalid_input"
+
+
+def test_agent_offers_search_only_with_a_help_center(conn, index):
+    without = SupportAgent(FakeClient(), conn, SETTINGS)
+    with_help = SupportAgent(FakeClient(), conn, SETTINGS, help_center=HelpCenter(index, WordEmbedder()))
+
+    assert without.tools == TOOL_DEFINITIONS
+    assert with_help.tools == [*TOOL_DEFINITIONS, HELP_CENTER_TOOL]
+
+
+def test_agent_runs_the_search_and_logs_the_results(conn, index):
+    client = FakeClient(
+        response(tool_use("t1", "search_help_center", query="accept paypal"), stop_reason="tool_use"),
+        response(text("Yes, we accept PayPal.")),
+    )
+    agent = SupportAgent(client, conn, SETTINGS, help_center=HelpCenter(index, WordEmbedder()))
+
+    reply = agent.reply("Can I pay with PayPal?")
+
+    assert reply.text == "Yes, we accept PayPal."
+    [call] = reply.tool_calls
+    assert call.name == "search_help_center"
+    assert call.result["results"][0]["article"] == "payment"
+    assert client.requests[0]["tools"][-1] == HELP_CENTER_TOOL
+
+
+def test_open_help_center_is_none_without_an_index(tmp_path):
+    assert open_help_center(tmp_path / "missing.db") is None

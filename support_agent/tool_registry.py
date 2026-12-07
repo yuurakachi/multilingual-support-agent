@@ -7,6 +7,7 @@ the model asks for one of them.
 
 from __future__ import annotations
 
+import functools
 import sqlite3
 
 from support_agent import tools
@@ -85,6 +86,21 @@ TOOL_DEFINITIONS = [
     ),
 ]
 
+# Sent only when the agent has a help center (see SupportAgent), so the agent
+# works as before when no index has been built.
+HELP_CENTER_TOOL = _definition(
+    "search_help_center",
+    "Search the store's help-center articles (shipping times and costs, tracking, address "
+    "changes, returns and refunds, cancellations, payment methods, damaged or faulty items, "
+    "warranty, account and password). Call this for general questions about how the store "
+    "works. It returns the closest sections, best first, with a score from 0 to 1; a section "
+    "may not answer the question, so read it before using it. It does not look up orders.",
+    {
+        "query": "The customer's question, in the language they used, rephrased as a short "
+        "standalone question if it depends on earlier messages.",
+    },
+)
+
 TOOL_FUNCTIONS = {
     "get_order_status": tools.get_order_status,
     "update_shipping_address": tools.update_shipping_address,
@@ -95,18 +111,22 @@ TOOL_FUNCTIONS = {
 
 _EXPECTED_ARGUMENTS = {
     definition["name"]: set(definition["input_schema"]["required"])
-    for definition in TOOL_DEFINITIONS
+    for definition in [*TOOL_DEFINITIONS, HELP_CENTER_TOOL]
 }
 
 
-def execute_tool(conn: sqlite3.Connection, name: str, tool_input) -> dict:
+def execute_tool(conn: sqlite3.Connection, name: str, tool_input, help_center=None) -> dict:
     """Run the tool the model asked for and always return a result dict.
 
     A bad request from the model (unknown tool, wrong arguments) or a bug in a
     tool becomes an error result, so one bad call cannot crash the conversation.
+    The help-center search takes `help_center` in place of the store connection.
     """
-    function = TOOL_FUNCTIONS.get(name)
-    if function is None:
+    if name == HELP_CENTER_TOOL["name"]:
+        function = functools.partial(tools.search_help_center, help_center)
+    elif name in TOOL_FUNCTIONS:
+        function = functools.partial(TOOL_FUNCTIONS[name], conn)
+    else:
         return {
             "ok": False,
             "error_code": "unknown_tool",
@@ -125,7 +145,7 @@ def execute_tool(conn: sqlite3.Connection, name: str, tool_input) -> dict:
         }
 
     try:
-        return function(conn, **tool_input)
+        return function(**tool_input)
     except Exception as error:  # noqa: BLE001 - a tool bug must not end the conversation
         return {
             "ok": False,

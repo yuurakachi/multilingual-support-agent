@@ -23,6 +23,7 @@ from support_agent.channels import TEXT_CHANNEL, VOICE_CHANNEL
 from support_agent.config import ConfigError, load_settings
 from support_agent.conversation_log import DEFAULT_LOG_DIR, ConversationLog
 from support_agent.db import DEFAULT_DB_PATH, connect
+from support_agent.help_center import HelpCenterError, open_help_center
 from support_agent.prompts import STORE_NAME
 from support_agent.seed import build_database
 
@@ -143,18 +144,28 @@ def main(argv: list[str] | None = None) -> int:
         build_database()
         print(f"Store database rebuilt at {DEFAULT_DB_PATH}")
 
+    try:
+        help_center = open_help_center()
+    except (ConfigError, HelpCenterError) as error:
+        print(f"Configuration problem: {error}", file=sys.stderr)
+        return 1
+
     conn = connect()
     # Same agent either way: only the channel and the interface around it change.
     channel = VOICE_CHANNEL if args.voice else TEXT_CHANNEL
 
     def new_conversation() -> tuple[SupportAgent, ConversationLog]:
         return (
-            build_agent(conn, settings, channel),
+            build_agent(conn, settings, channel, help_center),
             ConversationLog(settings, args.log_dir, channel=channel),
         )
 
     try:
         print(f"Model: {settings.model}")
+        if help_center is None:
+            print("Help center: off (build it with python -m support_agent.build_index)")
+        else:
+            print(f"Help center: on ({help_center.embedder.model})")
         if args.voice:
             # Imported only here, so the text chat runs without the audio packages.
             from support_agent.voice.chat import start_voice_chat

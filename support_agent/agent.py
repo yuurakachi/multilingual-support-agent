@@ -28,7 +28,7 @@ import anthropic
 
 from support_agent.channels import TEXT_CHANNEL, Channel
 from support_agent.config import Settings, load_settings
-from support_agent.tool_registry import TOOL_DEFINITIONS, execute_tool
+from support_agent.tool_registry import HELP_CENTER_TOOL, TOOL_DEFINITIONS, execute_tool
 
 # Ceiling for one model response (thinking included), not a target length.
 MAX_TOKENS = 16000
@@ -98,12 +98,16 @@ class SupportAgent:
         settings: Settings,
         clock: Callable[[], float] = time.perf_counter,
         channel: Channel = TEXT_CHANNEL,
+        help_center=None,
     ):
         self.client = client
         self.conn = conn
         self.settings = settings
         # The only thing the agent knows about how the customer reaches it.
         self.channel = channel
+        # Optional HelpCenter. Without one the search tool is not offered at all.
+        self.help_center = help_center
+        self.tools = TOOL_DEFINITIONS + ([HELP_CENTER_TOOL] if help_center else [])
         self.messages: list[dict] = []
         self._clock = clock
 
@@ -172,7 +176,7 @@ class SupportAgent:
             "model": self.settings.model,
             "max_tokens": MAX_TOKENS,
             "system": self.channel.system_prompt,
-            "tools": TOOL_DEFINITIONS,
+            "tools": self.tools,
             "messages": self.messages,
             # Prompt caching: tools, system prompt and earlier turns are identical
             # on every call, so the API can reuse them at a fraction of the price.
@@ -200,7 +204,7 @@ class SupportAgent:
             if block.type != "tool_use":
                 continue
             started = self._clock()
-            result = execute_tool(self.conn, block.name, block.input)
+            result = execute_tool(self.conn, block.name, block.input, self.help_center)
             latency_ms = self._elapsed_ms(started)
 
             is_error = not result.get("ok", False)
@@ -239,9 +243,12 @@ def build_agent(
     conn: sqlite3.Connection,
     settings: Settings | None = None,
     channel: Channel = TEXT_CHANNEL,
+    help_center=None,
 ) -> SupportAgent:
     """Create an agent that talks to the live API, configured from .env."""
     # Settings first: loading .env is what puts ANTHROPIC_API_KEY in the
     # environment, and the client reads it at the moment it is created.
     settings = settings or load_settings()
-    return SupportAgent(anthropic.Anthropic(), conn, settings, channel=channel)
+    return SupportAgent(
+        anthropic.Anthropic(), conn, settings, channel=channel, help_center=help_center
+    )
