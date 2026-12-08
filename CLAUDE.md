@@ -46,7 +46,7 @@ Also:
 
 ## Phases
 
-Phases 0-5 (text agent), phases 6-11 (voice channel) and the ElevenLabs option are complete. **In progress: RAG on branch `rag`** (see below); phases RAG-1 and RAG-2 are done, RAG-3 (evals) is next and waits for the owner's approval. The eval system built on the conversation logs is still planned for after that.
+Phases 0-5 (text agent), phases 6-11 (voice channel) and the ElevenLabs option are complete. **In progress: RAG on branch `rag`** (see below); phases RAG-1 to RAG-3 are done, RAG-4 (Cloud Run deploy) is next and waits for the owner's approval. The eval system built on the conversation logs is still planned for after that.
 
 ### RAG and Cloud Run (branch `rag`, started 2026-12-06)
 
@@ -60,6 +60,20 @@ Goal: a `search_help_center` tool backed by embeddings and a local vector index,
 - **RAG-2 (done, 2026-12-06):** 8 articles x 3 languages in `help_center/`, 69 sections indexed with 768-dimension vectors (cosine distance). `search_help_center(query)` returns the top 3 sections with a score; it is sent to the model only when `data/help_center.db` exists, so the scenario runners (which build `SupportAgent` without a help center) behave as before. The Gemini key should come from a project without billing, so the free tier applies; the deploy of RAG-4 should use a separate project. The prompt change (new "Help center" section; text cites "Source: <title>", voice does not) was approved by the owner and committed.
   - Live check: Spanish and Japanese chats searched, answered from the right article, cited it, said "I don't have that information" for an uncovered question (gift cards), and did not search for an order question (asked for the email first).
   - Findings for RAG-3: with all three languages in one index, the top 3 is often the same section in three languages, wasting two of the three slots (consider filtering by language or keeping one result per article). An uncovered question scored about 0.6 against about 0.7 for covered ones: too close for a fixed score threshold, so the model decides relevance for now. The local `multilingual-e5-small` comparison was moved to RAG-3 (it brings PyTorch, several hundred MB).
+- **RAG-3 (done, 2026-12-07):** `evals/retrieval_questions.json` (16 answerable questions plus 2 with no answer, each in es/ja/en = 54) and `python -m support_agent.eval_retrieval` (in-memory index per variant; `logs/retrieval_evals/<run>/summary.json`). Metrics at article level over the 48 answerable questions; one run each, 2026-12-08 UTC:
+
+  | variant | tool@3 | hit@1 | hit@3 | MRR |
+  |---|---|---|---|---|
+  | gemini-embedding-001, es+ja+en index | 1.000 | 0.979 | 1.000 | 0.986 |
+  | gemini-embedding-001, English-only index | 1.000 | 1.000 | 1.000 | 1.000 |
+  | multilingual-e5-small (local CPU), es+ja+en index | 0.938 | 0.729 | 0.938 | 0.843 |
+  | multilingual-e5-small, English-only index | 0.896 | 0.750 | 0.896 | 0.842 |
+
+  - Gemini's only miss: `payment_double` in Japanese ranked 3rd (still inside the tool's 3 sections). Cross-lingual search works: Spanish and Japanese questions against English-only articles scored 1.0 with Gemini.
+  - The repeated-language concern from RAG-2 did not cost anything measurable with Gemini (tool@3 = 1.0), so the tool was left unchanged.
+  - Top score, answerable vs unanswerable: Gemini 0.636-0.781 vs 0.586-0.643; e5-small 0.788-0.907 vs 0.793-0.823. The ranges overlap for both, so a fixed threshold would wrongly reject or accept questions: the model keeps deciding relevance.
+  - Limits of this measurement: 8 articles and 16 question types is small and Gemini is at the ceiling, so the set cannot separate the two Gemini variants; a harder set (more articles, overlapping topics) would. Questions were written by the same author as the articles.
+  - Free tier, measured from a 429 answer: 100 embedded texts per minute, counted per text, not per request. Bulk jobs (`build_index`, evals) pace themselves at 90 a minute and wait out a 429 or a network error (up to 3 tries); the live tool never waits. A full Gemini eval run takes several minutes because of this. `--no-gemini --local-model NAME` runs only a local model (`pip install -r requirements-eval.txt`; the model downloads to the Hugging Face cache, about 470 MB for e5-small).
 
 ### Text agent
 
@@ -119,6 +133,7 @@ npx -y @elevenlabs/cli@latest onboard init   # only to get an ElevenLabs key int
 python -m support_agent --voice   # push-to-talk voice chat: hold SPACE to talk, N new conversation, Q or Esc to leave. Needs a microphone, GROQ_API_KEY and STT_MODEL in .env
 python -m support_agent.run_scenarios   # ten scripted conversations against the live API (costs ~$0.12 per full run)
 python -m support_agent.build_index   # embed help_center/ into data/help_center.db (needs GEMINI_API_KEY and EMBEDDING_MODEL; rerun after editing an article)
+python -m support_agent.eval_retrieval   # retrieval evals (hit@1, hit@3, MRR) for Gemini, all-language and English-only index; add --local-model intfloat/multilingual-e5-small (and --no-gemini) to compare a local model
 python -m support_agent.latency_report  # average and worst-case latency per voice stage, from logs/ (or pass log files / folders)
 python -m support_agent.run_voice_scenarios   # the ten scenarios as speech, no microphone, live APIs (roughly $0.10-0.15 of Claude per full run; exits 1 because two scenarios are known to fail; --play to listen, --list, --make-audio to regenerate scenarios/audio/)
 ```
@@ -131,6 +146,9 @@ python -m support_agent.run_voice_scenarios   # the ten scenarios as speech, no 
 - `support_agent/tool_registry.py` — JSON Schema tool definitions sent to the model (`TOOL_DEFINITIONS` plus `HELP_CENTER_TOOL`), and `execute_tool` dispatcher
 - `support_agent/help_center.py` — RAG: `load_chunks` (one chunk per `## ` section), `GeminiEmbedder` (one `batchEmbedContents` POST with `httpx2`), `build_index` (sqlite-vec `vec0` table plus `index_info` with the model), `HelpCenter.search`, `open_help_center` (None when there is no index)
 - `support_agent/build_index.py` — CLI that builds `data/help_center.db`
+- `support_agent/eval_retrieval.py` — retrieval evals: `load_questions`, `score_question`, `summarize`, `run_variant`, `LocalEmbedder` (sentence-transformers, imported only with `--local-model`)
+- `evals/retrieval_questions.json` — labelled questions; `expected` lists every article that answers one, empty for no answer
+- `requirements-eval.txt` — optional extras for the local-model comparison; never needed by the agent or a deploy
 - `help_center/<es|ja|en>/<article>.md` — the help-center articles; the same file names in every language
 - `support_agent/prompts.py` — `build_system_prompt(setting, identifiers, style)`: the store policies shared by every channel plus the three parts a channel supplies (store name: Kumo Market). `SYSTEM_PROMPT` is the text chat's prompt, `VOICE_SYSTEM_PROMPT` the voice call's
 - `support_agent/channels.py` — `Channel` (name, system prompt, fallback message, optional per-language fallbacks), `TEXT_CHANNEL` and `VOICE_CHANNEL`
