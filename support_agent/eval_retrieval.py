@@ -36,6 +36,7 @@ from support_agent.config import PROJECT_ROOT, ConfigError, load_help_center_set
 from support_agent.help_center import (
     Chunk,
     Embedder,
+    FREE_TIER_TEXTS_PER_MINUTE,
     EmbeddingError,
     GeminiEmbedder,
     HelpCenter,
@@ -163,18 +164,19 @@ class LocalEmbedder:
 
 def print_report(summaries: dict[str, dict]) -> None:
     columns = ("tool@3", "hit@1", "hit@3", "mrr", "same_language_top")
-    print(f"{'variant':<32}{'lang':<6}" + "".join(f"{name:>19}" for name in columns))
+    width = max(len(name) for name in summaries) + 2
+    print(f"{'variant':<{width}}{'lang':<6}" + "".join(f"{name:>19}" for name in columns))
     for name, per_language in summaries.items():
         for language, summary in per_language.items():
             print(
-                f"{name:<32}{language:<6}"
+                f"{name:<{width}}{language:<6}"
                 + "".join(f"{summary.get(column, '-'):>19}" for column in columns)
             )
     print("\nTop score (min / mean / max):")
     for name, per_language in summaries.items():
         overall = per_language["all"]
         print(
-            f"  {name:<32} answerable {_format_spread(overall['top_score_answerable'])}"
+            f"  {name:<{width}}answerable {_format_spread(overall['top_score_answerable'])}"
             f"   unanswerable {_format_spread(overall['top_score_unanswerable'])}"
         )
 
@@ -188,21 +190,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--local-model", help="also evaluate this sentence-transformers model (runs on CPU)"
     )
+    parser.add_argument(
+        "--no-gemini",
+        action="store_true",
+        help="skip the Gemini variants (slow on the free tier) and run only --local-model",
+    )
     args = parser.parse_args(argv)
+    if args.no_gemini and not args.local_model:
+        parser.error("--no-gemini needs --local-model")
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
-
-    try:
-        settings = load_help_center_settings()
-    except ConfigError as error:
-        print(error, file=sys.stderr)
-        return 2
 
     chunks = load_chunks()
     questions = load_questions(articles={chunk.article for chunk in chunks})
     english = [chunk for chunk in chunks if chunk.language == "en"]
 
-    embedders = [GeminiEmbedder(settings.gemini_api_key, settings.embedding_model)]
+    embedders = []
+    if not args.no_gemini:
+        try:
+            settings = load_help_center_settings()
+        except ConfigError as error:
+            print(error, file=sys.stderr)
+            return 2
+        embedders.append(
+            GeminiEmbedder(
+                settings.gemini_api_key,
+                settings.embedding_model,
+                texts_per_minute=FREE_TIER_TEXTS_PER_MINUTE,
+            )
+        )
     if args.local_model:
         embedders.append(LocalEmbedder(args.local_model))
 

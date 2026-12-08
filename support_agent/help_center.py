@@ -17,6 +17,8 @@ a section, and a section is one searchable chunk.
 from __future__ import annotations
 
 import sqlite3
+import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Protocol
@@ -37,10 +39,20 @@ TOP_K = 3
 EMBED_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:batchEmbedContents"
 # The API takes at most 100 texts per batch request.
 BATCH_SIZE = 100
+# The free tier allows 100 texts a minute, counted per text, not per request
+# (measured 2026-12-06 from a 429 answer). Bulk jobs stay a little under it.
+FREE_TIER_TEXTS_PER_MINUTE = 90
+# A paced job that still gets a 429 waits a minute and tries again, this many times in all.
+RATE_LIMIT_ATTEMPTS = 3
 
 
 class EmbeddingError(Exception):
     """The embedding service could not turn the texts into vectors."""
+
+    # status_code is None when Gemini could not be reached at all.
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class HelpCenterError(Exception):
@@ -106,12 +118,21 @@ class GeminiEmbedder:
         dimensions: int = DIMENSIONS,
         post: Callable[..., httpx2.Response] = httpx2.post,
         timeout_seconds: float = 30.0,
+        texts_per_minute: int | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
     ):
         self._api_key = api_key
         self.model = model
         self.dimensions = dimensions
         self._post = post
         self._timeout_seconds = timeout_seconds
+        # Optional pacing for bulk work (indexing, evals). The live tool leaves it
+        # off: a customer should get an error, not a minute of silence.
+        self._texts_per_minute = texts_per_minute
+        self._clock = clock
+        self._sleep = sleep
+        self._sent: list[tuple[float, int]] = []  # (when, how many texts)
 
     def embed(self, texts: list[str], task_type: str) -> list[list[float]]:
         """`task_type` is RETRIEVAL_DOCUMENT for articles, RETRIEVAL_QUERY for questions.
@@ -119,10 +140,41 @@ class GeminiEmbedder:
         The model places a question and the passage that answers it closer
         together when it is told which one is which.
         """
+        batch_size = min(BATCH_SIZE, self._texts_per_minute or BATCH_SIZE)
         vectors = []
-        for start in range(0, len(texts), BATCH_SIZE):
-            vectors.extend(self._embed_batch(texts[start : start + BATCH_SIZE], task_type))
+        for start in range(0, len(texts), batch_size):
+            batch = texts[start : start + batch_size]
+            vectors.extend(self._embed_paced(batch, task_type))
         return vectors
+
+    def _embed_paced(self, batch: list[str], task_type: str) -> list[list[float]]:
+        for attempt in range(1, RATE_LIMIT_ATTEMPTS + 1):
+            self._wait_for_quota(len(batch))
+            try:
+                return self._embed_batch(batch, task_type)
+            except EmbeddingError as error:
+                # Only paced (bulk) jobs wait out a rate limit or a network blip;
+                # the live tool fails fast.
+                retryable = error.status_code in (429, None)
+                if not retryable or self._texts_per_minute is None:
+                    raise
+                if attempt == RATE_LIMIT_ATTEMPTS:
+                    raise
+                print(f"{error}. Waiting a minute before retrying.", file=sys.stderr)
+                self._sleep(60)
+        raise AssertionError("unreachable")
+
+    def _wait_for_quota(self, count: int) -> None:
+        """Sleep until sending `count` more texts keeps the last minute under the limit."""
+        if self._texts_per_minute is None:
+            return
+        while True:
+            now = self._clock()
+            self._sent = [(when, sent) for when, sent in self._sent if now - when < 60]
+            if sum(sent for _, sent in self._sent) + count <= self._texts_per_minute:
+                self._sent.append((now, count))
+                return
+            self._sleep(self._sent[0][0] + 60 - now)
 
     def _embed_batch(self, texts: list[str], task_type: str) -> list[list[float]]:
         requests = [
@@ -145,11 +197,17 @@ class GeminiEmbedder:
             raise EmbeddingError(f"Could not reach Gemini: {type(error).__name__}") from error
 
         if response.status_code != 200:
-            raise EmbeddingError(f"Gemini answered {response.status_code}: {_error_message(response)}")
+            raise EmbeddingError(
+                f"Gemini answered {response.status_code}: {_error_message(response)}",
+                status_code=response.status_code,
+            )
 
         embeddings = response.json().get("embeddings") or []
         if len(embeddings) != len(texts):
-            raise EmbeddingError(f"Gemini returned {len(embeddings)} vectors for {len(texts)} texts")
+            raise EmbeddingError(
+                f"Gemini returned {len(embeddings)} vectors for {len(texts)} texts",
+                status_code=response.status_code,
+            )
         return [embedding["values"] for embedding in embeddings]
 
 

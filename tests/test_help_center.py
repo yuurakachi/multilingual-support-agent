@@ -287,3 +287,79 @@ def test_agent_runs_the_search_and_logs_the_results(conn, index):
 
 def test_open_help_center_is_none_without_an_index(tmp_path):
     assert open_help_center(tmp_path / "missing.db") is None
+
+
+def test_pacing_waits_when_the_last_minute_is_full():
+    now = [0.0]
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+
+    embedder = GeminiEmbedder(
+        "key", "m", post=FakePost(), texts_per_minute=10, clock=lambda: now[0], sleep=sleep
+    )
+    embedder.embed(["t"] * 25, "RETRIEVAL_DOCUMENT")
+
+    # Batches of 10: the first goes at once, each later one a minute after the previous.
+    assert slept == [60.0, 60.0]
+
+
+def test_no_pacing_by_default():
+    embedder = GeminiEmbedder("key", "m", post=FakePost(), sleep=lambda s: pytest.fail("slept"))
+    embedder.embed(["t"] * 150, "RETRIEVAL_DOCUMENT")
+
+
+class FlakyPost(FakePost):
+    """Answers 429 the first `failures` times, then works."""
+
+    def __init__(self, failures):
+        super().__init__()
+        self.failures = failures
+
+    def __call__(self, url, **kwargs):
+        if self.failures:
+            self.failures -= 1
+            self.requests.append((url, kwargs))
+            return httpx2.Response(429, content=b'{"error": {"message": "quota"}}')
+        return super().__call__(url, **kwargs)
+
+
+def test_paced_job_waits_out_a_rate_limit():
+    slept = []
+    embedder = GeminiEmbedder(
+        "key", "m", post=FlakyPost(failures=2), texts_per_minute=90, sleep=slept.append
+    )
+
+    assert len(embedder.embed(["t"], "RETRIEVAL_DOCUMENT")) == 1
+    assert slept == [60, 60]
+
+
+def test_paced_job_gives_up_after_three_rate_limits():
+    embedder = GeminiEmbedder(
+        "key", "m", post=FlakyPost(failures=3), texts_per_minute=90, sleep=lambda s: None
+    )
+    with pytest.raises(EmbeddingError, match="429"):
+        embedder.embed(["t"], "RETRIEVAL_DOCUMENT")
+
+
+def test_live_search_never_waits_on_a_rate_limit():
+    embedder = GeminiEmbedder("key", "m", post=FlakyPost(failures=1), sleep=lambda s: pytest.fail("slept"))
+    with pytest.raises(EmbeddingError) as error:
+        embedder.embed(["t"], "RETRIEVAL_QUERY")
+    assert error.value.status_code == 429
+
+
+def test_paced_job_retries_a_network_failure():
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            raise httpx2.ConnectError("blip")
+        return FakePost()(url, **kwargs)
+
+    embedder = GeminiEmbedder("key", "m", post=post, texts_per_minute=90, sleep=lambda s: None)
+    assert len(embedder.embed(["t"], "RETRIEVAL_DOCUMENT")) == 1
+    assert len(calls) == 2

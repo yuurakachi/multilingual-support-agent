@@ -1,0 +1,5 @@
+# Optional: only for comparing a local embedding model in the retrieval evals
+# (python -m support_agent.eval_retrieval --local-model intfloat/multilingual-e5-small).
+# Brings PyTorch, several hundred MB; the agent itself never needs it.
+-r requirements.txt
+sentence-transformers>=3.0

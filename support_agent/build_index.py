@@ -12,6 +12,7 @@ import sys
 from support_agent.config import ConfigError, load_help_center_settings
 from support_agent.help_center import (
     INDEX_PATH,
+    FREE_TIER_TEXTS_PER_MINUTE,
     EmbeddingError,
     GeminiEmbedder,
     build_index,
@@ -28,7 +29,11 @@ def main() -> int:
         return 2
 
     chunks = load_chunks()
-    embedder = GeminiEmbedder(settings.gemini_api_key, settings.embedding_model)
+    embedder = GeminiEmbedder(
+        settings.gemini_api_key,
+        settings.embedding_model,
+        texts_per_minute=FREE_TIER_TEXTS_PER_MINUTE,
+    )
     INDEX_PATH.parent.mkdir(exist_ok=True)
     conn = connect_index(INDEX_PATH)
     try:
